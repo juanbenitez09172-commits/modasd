@@ -53,10 +53,19 @@ namespace {
         if (failed(state, "formato", reader->SetCurrentMediaType(video, nullptr, type.Get()))) return;
 
         UINT32 srcW = 0, srcH = 0;
+        LONG stride = 0;
         auto readSize = [&] {
             ComPtr<IMFMediaType> current;
             if (FAILED(reader->GetCurrentMediaType(video, &current))) return false;
-            return SUCCEEDED(MFGetAttributeSize(current.Get(), MF_MT_FRAME_SIZE, &srcW, &srcH)) && srcW && srcH;
+            if (FAILED(MFGetAttributeSize(current.Get(), MF_MT_FRAME_SIZE, &srcW, &srcH)) || !srcW || !srcH) return false;
+            UINT32 value = 0;
+            if (SUCCEEDED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &value))) {
+                stride = static_cast<LONG>(static_cast<INT32>(value));
+            }
+            else {
+                stride = -static_cast<LONG>(srcW) * 4;
+            }
+            return true;
         };
         if (!readSize()) return;
 
@@ -89,13 +98,21 @@ namespace {
                 std::this_thread::sleep_for(std::chrono::milliseconds(3));
             }
 
+            // Lock() simple: el buffer que entrega Windows no siempre es IMF2DBuffer.
             ComPtr<IMFMediaBuffer> buffer;
-            ComPtr<IMF2DBuffer> buffer2d;
             if (failed(state, "buffer", sample->ConvertToContiguousBuffer(&buffer))) return;
-            if (failed(state, "buffer2d", buffer.As(&buffer2d))) return;
-            BYTE* scan = nullptr;
-            LONG pitch = 0;
-            if (failed(state, "bloquear", buffer2d->Lock2D(&scan, &pitch))) return;
+            BYTE* data = nullptr;
+            DWORD length = 0;
+            if (failed(state, "bloquear", buffer->Lock(&data, nullptr, &length))) return;
+            LONG pitch = stride;
+            size_t rowBytes = static_cast<size_t>(pitch < 0 ? -pitch : pitch);
+            if (rowBytes < static_cast<size_t>(srcW) * 4 || rowBytes * srcH > length) {
+                buffer->Unlock();
+                failed(state, "tamano", E_UNEXPECTED);
+                return;
+            }
+            // Con stride negativo la imagen viene de abajo hacia arriba.
+            BYTE const* scan = pitch < 0 ? data + rowBytes * (srcH - 1) : data;
 
             int w = static_cast<int>(std::min<UINT32>(srcW, 480));
             int h = std::max(1, static_cast<int>(static_cast<uint64_t>(srcH) * w / srcW));
@@ -111,7 +128,7 @@ namespace {
                     dst[x * 4 + 3] = 255;
                 }
             }
-            buffer2d->Unlock2D();
+            buffer->Unlock();
             framesThisLoop++;
 
             std::lock_guard lock(state->mutex);
