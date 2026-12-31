@@ -1,6 +1,4 @@
 // Android: decodifica el MP4 en bucle con MediaCodec (NDK).
-#include <media/NdkImage.h>
-#include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
@@ -39,37 +37,88 @@ namespace {
         int fd = -1;
         AMediaExtractor* extractor = nullptr;
         AMediaFormat* format = nullptr;
-        AImageReader* reader = nullptr;
         AMediaCodec* codec = nullptr;
         bool started = false;
 
         ~Decoder() {
             if (started) AMediaCodec_stop(codec);
             if (codec) AMediaCodec_delete(codec);
-            if (reader) AImageReader_delete(reader);
             if (format) AMediaFormat_delete(format);
             if (extractor) AMediaExtractor_delete(extractor);
             if (fd >= 0) close(fd);
         }
     };
 
-    // Pasa una imagen YUV 4:2:0 a RGBA, achicada a lo ancho.
-    bool convert(AImage* image, std::vector<uint8_t>& out, int& outW, int& outH) {
-        AImageCropRect crop{};
-        if (AImage_getCropRect(image, &crop) != AMEDIA_OK) return false;
-        int srcW = crop.right - crop.left;
-        int srcH = crop.bottom - crop.top;
-        if (srcW <= 0 || srcH <= 0) return false;
+    constexpr int32_t COLOR_I420 = 19;
+    constexpr int32_t COLOR_NV12 = 21;
+    constexpr int32_t COLOR_YV12 = 0x32315659;
 
-        uint8_t* planes[3] = {};
-        int rowStride[3] = {};
-        int pixelStride[3] = {};
-        for (int i = 0; i < 3; i++) {
-            int length = 0;
-            if (AImage_getPlaneData(image, i, &planes[i], &length) != AMEDIA_OK) return false;
-            if (AImage_getPlaneRowStride(image, i, &rowStride[i]) != AMEDIA_OK) return false;
-            if (AImage_getPlanePixelStride(image, i, &pixelStride[i]) != AMEDIA_OK) return false;
+    // Como vienen acomodados los cuadros que entrega el decodificador.
+    struct Layout {
+        int32_t color = 0;
+        int32_t width = 0;
+        int32_t height = 0;
+        int32_t stride = 0;
+        int32_t slice = 0;
+        int32_t left = 0;
+        int32_t top = 0;
+        int32_t right = -1;
+        int32_t bottom = -1;
+    };
+
+    bool readLayout(AMediaCodec* codec, Layout& layout) {
+        AMediaFormat* format = AMediaCodec_getOutputFormat(codec);
+        if (!format) return false;
+        layout = Layout{};
+        AMediaFormat_getInt32(format, "color-format", &layout.color);
+        AMediaFormat_getInt32(format, "width", &layout.width);
+        AMediaFormat_getInt32(format, "height", &layout.height);
+        AMediaFormat_getInt32(format, "stride", &layout.stride);
+        AMediaFormat_getInt32(format, "slice-height", &layout.slice);
+        if (!AMediaFormat_getInt32(format, "crop-left", &layout.left)) layout.left = 0;
+        if (!AMediaFormat_getInt32(format, "crop-top", &layout.top)) layout.top = 0;
+        if (!AMediaFormat_getInt32(format, "crop-right", &layout.right)) layout.right = layout.width - 1;
+        if (!AMediaFormat_getInt32(format, "crop-bottom", &layout.bottom)) layout.bottom = layout.height - 1;
+        AMediaFormat_delete(format);
+        return layout.width > 0 && layout.height > 0;
+    }
+
+    // Pasa un cuadro YUV 4:2:0 a RGBA, achicado a lo ancho.
+    // Nunca lee fuera del buffer: si las cuentas no dan, devuelve false.
+    bool convert(uint8_t const* data, size_t size, Layout const& layout,
+        std::vector<uint8_t>& out, int& outW, int& outH) {
+        size_t stride = layout.stride >= layout.width ? layout.stride : layout.width;
+        size_t slice = layout.slice >= layout.height ? layout.slice : layout.height;
+        if (layout.slice <= 0) {
+            size_t guess = size * 2 / (stride * 3);
+            if (guess > slice && guess < slice + 64) slice = guess;
         }
+        int srcW = layout.right - layout.left + 1;
+        int srcH = layout.bottom - layout.top + 1;
+        if (layout.left < 0 || layout.top < 0 || srcW <= 0 || srcH <= 0
+            || layout.right >= layout.width || layout.bottom >= layout.height) return false;
+
+        size_t lumaSize = stride * slice;
+        size_t chromaStride = stride;
+        size_t chromaStep = 2;
+        size_t uStart = lumaSize;
+        size_t vStart = lumaSize + 1;
+        if (layout.color == COLOR_I420) {
+            chromaStride = stride / 2;
+            chromaStep = 1;
+            vStart = uStart + chromaStride * (slice / 2);
+        }
+        else if (layout.color == COLOR_YV12) {
+            chromaStride = (stride / 2 + 15) / 16 * 16;
+            chromaStep = 1;
+            vStart = lumaSize;
+            uStart = vStart + chromaStride * (slice / 2);
+        }
+        else if (layout.color != COLOR_NV12) return false;
+
+        size_t lastChroma = (layout.bottom / 2) * chromaStride + (layout.right / 2) * chromaStep;
+        size_t lastLuma = layout.bottom * stride + layout.right;
+        if (lastLuma >= size || uStart + lastChroma >= size || vStart + lastChroma >= size) return false;
 
         outW = std::min(srcW, 384);
         outH = std::max(1, srcH * outW / srcW);
@@ -77,16 +126,14 @@ namespace {
         auto clamp = [](int v) { return static_cast<uint8_t>(std::clamp(v, 0, 255)); };
 
         for (int y = 0; y < outH; y++) {
-            int sy = crop.top + y * srcH / outH;
-            uint8_t const* yRow = planes[0] + static_cast<size_t>(sy) * rowStride[0];
-            uint8_t const* uRow = planes[1] + static_cast<size_t>(sy / 2) * rowStride[1];
-            uint8_t const* vRow = planes[2] + static_cast<size_t>(sy / 2) * rowStride[2];
+            size_t sy = layout.top + y * srcH / outH;
             uint8_t* dst = out.data() + static_cast<size_t>(y) * outW * 4;
             for (int x = 0; x < outW; x++) {
-                int sx = crop.left + x * srcW / outW;
-                int c = 298 * (yRow[sx * pixelStride[0]] - 16) + 128;
-                int d = uRow[(sx / 2) * pixelStride[1]] - 128;
-                int e = vRow[(sx / 2) * pixelStride[2]] - 128;
+                size_t sx = layout.left + x * srcW / outW;
+                size_t chroma = (sy / 2) * chromaStride + (sx / 2) * chromaStep;
+                int c = 298 * (data[sy * stride + sx] - 16) + 128;
+                int d = data[uStart + chroma] - 128;
+                int e = data[vStart + chroma] - 128;
                 dst[x * 4 + 0] = clamp((c + 409 * e) >> 8);
                 dst[x * 4 + 1] = clamp((c - 100 * d - 208 * e) >> 8);
                 dst[x * 4 + 2] = clamp((c + 516 * d) >> 8);
@@ -123,24 +170,17 @@ namespace {
         }
         if (!dec.format) return fail(state, "sin pista de video");
 
-        int32_t width = 0, height = 0;
-        if (!AMediaFormat_getInt32(dec.format, AMEDIAFORMAT_KEY_WIDTH, &width)
-            || !AMediaFormat_getInt32(dec.format, AMEDIAFORMAT_KEY_HEIGHT, &height)) {
-            return fail(state, "sin tamano");
-        }
-        if (AImageReader_new(width, height, AIMAGE_FORMAT_YUV_420_888, 4, &dec.reader) != AMEDIA_OK) {
-            return fail(state, "lector");
-        }
-        ANativeWindow* window = nullptr;
-        if (AImageReader_getWindow(dec.reader, &window) != AMEDIA_OK) return fail(state, "ventana");
-
+        // Sin superficie: los cuadros salen como bytes en memoria.
+        AMediaFormat_setInt32(dec.format, "color-format", COLOR_NV12);
         dec.codec = AMediaCodec_createDecoderByType(mime.c_str());
         if (!dec.codec) return fail(state, "sin decodificador");
-        if (AMediaCodec_configure(dec.codec, dec.format, window, nullptr, 0) != AMEDIA_OK) {
+        if (AMediaCodec_configure(dec.codec, dec.format, nullptr, nullptr, 0) != AMEDIA_OK) {
             return fail(state, "configurar");
         }
         if (AMediaCodec_start(dec.codec) != AMEDIA_OK) return fail(state, "iniciar");
         dec.started = true;
+        Layout layout;
+        bool hasLayout = false;
 
         auto start = std::chrono::steady_clock::now();
         bool inputDone = false;
@@ -169,40 +209,37 @@ namespace {
 
             AMediaCodecBufferInfo output{};
             ssize_t out = AMediaCodec_dequeueOutputBuffer(dec.codec, &output, 5000);
+            if (out == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                hasLayout = readLayout(dec.codec, layout);
+                continue;
+            }
             if (out < 0) continue;
 
             bool end = output.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM;
-            bool render = output.size > 0;
-            if (render) {
+            if (output.size > 0) {
                 auto due = start + std::chrono::microseconds(output.presentationTimeUs);
                 while (!state->stop && std::chrono::steady_clock::now() < due) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(3));
                 }
-            }
-            AMediaCodec_releaseOutputBuffer(dec.codec, out, render);
 
-            if (render) {
-                AImage* image = nullptr;
-                // La imagen llega un instante despues de soltar el buffer.
-                for (int i = 0; i < 20 && !image && !state->stop; i++) {
-                    if (AImageReader_acquireLatestImage(dec.reader, &image) != AMEDIA_OK) {
-                        image = nullptr;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    }
-                }
-                if (image) {
-                    int w = 0, h = 0;
-                    bool ok = convert(image, pixels, w, h);
-                    AImage_delete(image);
-                    if (!ok) return fail(state, "formato de imagen");
-                    framesThisLoop++;
-                    std::lock_guard lock(state->mutex);
-                    state->frame.swap(pixels);
-                    state->width = w;
-                    state->height = h;
-                    state->fresh = true;
-                }
+                if (!hasLayout) hasLayout = readLayout(dec.codec, layout);
+                size_t capacity = 0;
+                uint8_t* buffer = AMediaCodec_getOutputBuffer(dec.codec, out, &capacity);
+                int w = 0, h = 0;
+                bool ok = hasLayout && buffer && output.offset >= 0
+                    && static_cast<size_t>(output.offset) + output.size <= capacity
+                    && convert(buffer + output.offset, output.size, layout, pixels, w, h);
+                AMediaCodec_releaseOutputBuffer(dec.codec, out, false);
+                if (!ok) return fail(state, "formato de imagen " + std::to_string(layout.color));
+
+                framesThisLoop++;
+                std::lock_guard lock(state->mutex);
+                state->frame.swap(pixels);
+                state->width = w;
+                state->height = h;
+                state->fresh = true;
             }
+            else AMediaCodec_releaseOutputBuffer(dec.codec, out, false);
 
             if (end) {
                 if (framesThisLoop == 0) return fail(state, "sin cuadros");
