@@ -37,6 +37,8 @@ class BannerNode : public CCNode {
     std::unique_ptr<VideoPlayer> m_player;
     Ref<CCTexture2D> m_texture;
     CCSprite* m_sprite = nullptr;
+    CCLabelBMFont* m_info = nullptr;
+    std::string m_error;
     std::vector<uint8_t> m_pixels;
     int m_width = 0;
     int m_height = 0;
@@ -69,10 +71,16 @@ class BannerNode : public CCNode {
         sprite->setPosition({ROW_W / 2, ROW_H / 2});
     }
 
+    // Texto chico en la fila para saber por que no se ve el banner.
+    void info(std::string const& text) {
+        m_info->setString(text.c_str());
+    }
+
     void showImage() {
         if (m_sprite) return;
         auto sprite = CCSprite::create(this->path().string().c_str());
-        if (!sprite) return;
+        if (!sprite) return this->info("no se pudo abrir la imagen");
+        this->info("");
         this->cover(sprite);
         this->addChild(sprite);
         m_sprite = sprite;
@@ -91,10 +99,17 @@ class BannerNode : public CCNode {
             return;
         }
         auto url = fmt::format("{}/{}", FILES, m_name);
+        this->info("descargando banner...");
         m_task.spawn(web::WebRequest().get(url), [this](web::WebResponse res) {
-            if (!res.ok()) return;
-            if (!utils::file::createDirectoryAll(Mod::get()->getSaveDir() / "banners")) return;
-            if (!res.into(this->path())) return;
+            if (!res.ok()) {
+                log::warn("Banner {}: HTTP {} {}", m_name, res.code(), res.errorMessage());
+                return this->info(fmt::format("banner: error {}", res.code()));
+            }
+            if (!utils::file::createDirectoryAll(Mod::get()->getSaveDir() / "banners")
+                || !res.into(this->path())) {
+                return this->info("banner: no se pudo guardar");
+            }
+            this->info("");
             m_ready = true;
             this->start();
         });
@@ -106,12 +121,23 @@ class BannerNode : public CCNode {
         if (name.find_first_of("/\\:") == std::string::npos && name.find("..") == std::string::npos) {
             m_name = std::move(name);
         }
+        m_info = CCLabelBMFont::create("", "chatFont.fnt");
+        m_info->setScale(.4f);
+        m_info->setPosition({ROW_W / 2 + 40.f, 7.f});
+        this->addChild(m_info, 1);
         this->scheduleUpdate();
         return true;
     }
 
     void update(float) override {
-        if (!m_player || !m_player->takeFrame(m_pixels, m_width, m_height)) return;
+        if (!m_player) return;
+        if (auto error = m_player->error(); !error.empty() && error != m_error) {
+            m_error = error;
+            log::warn("Banner {}: {}", m_name, error);
+            this->info(error);
+        }
+        if (!m_player->takeFrame(m_pixels, m_width, m_height)) return;
+        this->info("");
 
         if (!m_texture || m_texture->getPixelsWide() != static_cast<unsigned>(m_width)
             || m_texture->getPixelsHigh() != static_cast<unsigned>(m_height)) {
@@ -202,7 +228,8 @@ class ListPopup : public Popup {
         m_mainLayer->addChildAtPosition(m_pageLabel, Anchor::Bottom, {0.f, 18.f});
 
         m_scroll = ScrollLayer::create(CCSize{ROW_W, VIEW_H});
-        m_scroll->setPosition({(450.f - ROW_W) / 2, 34.f});
+        // El ancla del ScrollLayer de Geode esta en su centro.
+        m_scroll->setPosition({450.f / 2, 34.f + VIEW_H / 2});
         m_mainLayer->addChild(m_scroll);
 
         m_status = CCLabelBMFont::create("", "bigFont.fnt");

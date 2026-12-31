@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <mutex>
 #include <thread>
 #include "video.hpp"
@@ -20,26 +21,36 @@ struct VideoPlayer::State {
     int width = 0;
     int height = 0;
     bool fresh = false;
+    std::string error;
 };
 
 namespace {
+    bool failed(std::shared_ptr<VideoPlayer::State> const& state, char const* step, HRESULT result) {
+        if (SUCCEEDED(result)) return false;
+        char text[96];
+        std::snprintf(text, sizeof(text), "video: %s (0x%08lX)", step, static_cast<unsigned long>(result));
+        std::lock_guard lock(state->mutex);
+        state->error = text;
+        return true;
+    }
+
     void decodeLoop(std::shared_ptr<VideoPlayer::State> state, std::filesystem::path file) {
         ComPtr<IMFAttributes> attrs;
-        if (FAILED(MFCreateAttributes(&attrs, 1))) return;
+        if (failed(state, "atributos", MFCreateAttributes(&attrs, 1))) return;
         attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
 
         ComPtr<IMFSourceReader> reader;
-        if (FAILED(MFCreateSourceReaderFromURL(file.wstring().c_str(), attrs.Get(), &reader))) return;
+        if (failed(state, "abrir", MFCreateSourceReaderFromURL(file.wstring().c_str(), attrs.Get(), &reader))) return;
 
         auto const video = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
         reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
         reader->SetStreamSelection(video, TRUE);
 
         ComPtr<IMFMediaType> type;
-        if (FAILED(MFCreateMediaType(&type))) return;
+        if (failed(state, "tipo", MFCreateMediaType(&type))) return;
         type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-        if (FAILED(reader->SetCurrentMediaType(video, nullptr, type.Get()))) return;
+        if (failed(state, "formato", reader->SetCurrentMediaType(video, nullptr, type.Get()))) return;
 
         UINT32 srcW = 0, srcH = 0;
         auto readSize = [&] {
@@ -57,7 +68,7 @@ namespace {
             DWORD flags = 0;
             LONGLONG time = 0;
             ComPtr<IMFSample> sample;
-            if (FAILED(reader->ReadSample(video, 0, nullptr, &flags, &time, &sample))) return;
+            if (failed(state, "leer", reader->ReadSample(video, 0, nullptr, &flags, &time, &sample))) return;
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
                 if (!readSize()) return;
             }
@@ -80,10 +91,11 @@ namespace {
 
             ComPtr<IMFMediaBuffer> buffer;
             ComPtr<IMF2DBuffer> buffer2d;
-            if (FAILED(sample->ConvertToContiguousBuffer(&buffer)) || FAILED(buffer.As(&buffer2d))) return;
+            if (failed(state, "buffer", sample->ConvertToContiguousBuffer(&buffer))) return;
+            if (failed(state, "buffer2d", buffer.As(&buffer2d))) return;
             BYTE* scan = nullptr;
             LONG pitch = 0;
-            if (FAILED(buffer2d->Lock2D(&scan, &pitch))) return;
+            if (failed(state, "bloquear", buffer2d->Lock2D(&scan, &pitch))) return;
 
             int w = static_cast<int>(std::min<UINT32>(srcW, 480));
             int h = std::max(1, static_cast<int>(static_cast<uint64_t>(srcH) * w / srcW));
@@ -114,7 +126,7 @@ namespace {
 VideoPlayer::VideoPlayer(std::filesystem::path const& file) : m_state(std::make_shared<State>()) {
     std::thread([state = m_state, file] {
         HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        if (SUCCEEDED(MFStartup(MF_VERSION))) {
+        if (!failed(state, "iniciar", MFStartup(MF_VERSION))) {
             decodeLoop(state, file);
             MFShutdown();
         }
@@ -124,6 +136,11 @@ VideoPlayer::VideoPlayer(std::filesystem::path const& file) : m_state(std::make_
 
 VideoPlayer::~VideoPlayer() {
     m_state->stop = true;
+}
+
+std::string VideoPlayer::error() {
+    std::lock_guard lock(m_state->mutex);
+    return m_state->error;
 }
 
 bool VideoPlayer::takeFrame(std::vector<uint8_t>& out, int& width, int& height) {
