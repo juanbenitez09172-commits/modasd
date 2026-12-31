@@ -4,6 +4,7 @@
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/ui/ScrollLayer.hpp>
 #include <Geode/ui/TextInput.hpp>
+#include <Geode/utils/file.hpp>
 #include <Geode/utils/web.hpp>
 #include <unordered_map>
 #include "video.hpp"
@@ -43,7 +44,7 @@ class BannerNode : public CCNode {
     bool m_ready = false;
     bool m_active = false;
 
-    std::filesystem::path path() const {
+    asp::fs::Path path() const {
         return Mod::get()->getSaveDir() / "banners" / m_name;
     }
 
@@ -70,8 +71,7 @@ class BannerNode : public CCNode {
 
     void showImage() {
         if (m_sprite) return;
-        auto utf8 = this->path().u8string();
-        auto sprite = CCSprite::create(std::string(utf8.begin(), utf8.end()).c_str());
+        auto sprite = CCSprite::create(this->path().string().c_str());
         if (!sprite) return;
         this->cover(sprite);
         this->addChild(sprite);
@@ -81,21 +81,19 @@ class BannerNode : public CCNode {
     void start() {
         if (!m_ready || !m_active) return;
         if (!this->isVideo()) return this->showImage();
-        if (!m_player) m_player = std::make_unique<VideoPlayer>(this->path());
+        if (!m_player) m_player = std::make_unique<VideoPlayer>(std::filesystem::path(this->path().native()));
     }
 
     void request() {
         m_requested = true;
-        std::error_code ec;
-        if (std::filesystem::exists(this->path(), ec)) {
+        if (this->path().exists()) {
             m_ready = true;
             return;
         }
         auto url = fmt::format("{}/{}", FILES, m_name);
         m_task.spawn(web::WebRequest().get(url), [this](web::WebResponse res) {
             if (!res.ok()) return;
-            std::error_code ec;
-            std::filesystem::create_directories(this->path().parent_path(), ec);
+            if (!utils::file::createDirectoryAll(Mod::get()->getSaveDir() / "banners")) return;
             if (!res.into(this->path())) return;
             m_ready = true;
             this->start();
