@@ -4,12 +4,35 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: android
+            os: ubuntu-latest
+            target: Android64
+          - name: pc
+            os: windows-latest
+            target: Win64
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: geode-sdk/build-geode-mod@main
         id: build
+        with:
+          target: ${{ matrix.target }}
+          android-min-sdk: 24
+          combine: true
+
+  unir:
+    name: unir en un solo .geode
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: geode-sdk/build-geode-mod/combine@main
+        id: unir
       - uses: actions/upload-artifact@v4
         with:
-          name: impossible-list-geode
-          path: ${{ steps.build.outputs.build-output }}
+          name: impossible-list
+          path: ${{ steps.unir.outputs.build-output }}
