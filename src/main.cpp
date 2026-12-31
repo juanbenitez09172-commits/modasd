@@ -119,6 +119,32 @@ namespace {
     }
 }
 
+// Menu que ignora los toques fuera del area visible del scroll
+// (el recorte solo afecta lo que se dibuja).
+class ClippedMenu : public CCMenu {
+    CCNode* m_clip = nullptr;
+
+    bool ccTouchBegan(CCTouch* touch, CCEvent* event) override {
+        auto local = m_clip->convertToNodeSpace(touch->getLocation());
+        auto size = m_clip->getContentSize();
+        if (local.x < 0.f || local.y < 0.f || local.x > size.width || local.y > size.height) return false;
+        return CCMenu::ccTouchBegan(touch, event);
+    }
+
+public:
+    static ClippedMenu* create(CCNode* clip) {
+        auto ret = new ClippedMenu();
+        if (ret->init()) {
+            ret->m_clip = clip;
+            ret->setPosition({0.f, 0.f});
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+};
+
 // Pide el nivel a los servidores de GD y abre directamente su pantalla.
 class LevelOpener : public LevelManagerDelegate {
     static void show(CCArray* levels) {
@@ -370,16 +396,10 @@ class DetailPopup : public Popup {
     }
 
     void button(CCNode* parent, char const* text, CCPoint pos, std::function<void()> callback) {
-        auto menu = CCMenu::create();
-        menu->setPosition({0.f, 0.f});
+        auto menu = ClippedMenu::create(m_scroll);
         auto sprite = ButtonSprite::create(text);
         sprite->setScale(.55f);
-        auto item = CCMenuItemExt::createSpriteExtra(sprite, [this, callback](auto) {
-            // El recorte del scroll no bloquea los toques: se revisa a mano.
-            auto local = m_scroll->convertToNodeSpace(getMousePos());
-            if (local.y < 0.f || local.y > m_scroll->getContentHeight()) return;
-            callback();
-        });
+        auto item = CCMenuItemExt::createSpriteExtra(sprite, [callback](auto) { callback(); });
         item->setPosition(pos);
         menu->addChild(item);
         parent->addChild(menu, 4);
@@ -406,6 +426,7 @@ class DetailPopup : public Popup {
 
         m_scroll = ScrollLayer::create(CCSize{W, 232.f});
         m_scroll->setPosition({210.f, 14.f + 116.f});
+        m_scroll->setStealingTouches(true);
         m_mainLayer->addChild(m_scroll);
 
         auto showcase = level["showcaseLink"].asString().unwrapOr("");
@@ -415,8 +436,7 @@ class DetailPopup : public Popup {
         video->addChild(preview, 0);
         preview->setActive(true);
         if (!showcase.empty()) {
-            auto menu = CCMenu::create();
-            menu->setPosition({0.f, 0.f});
+            auto menu = ClippedMenu::create(m_scroll);
             auto play = CCSprite::createWithSpriteFrameName("GJ_playBtn2_001.png");
             play->setScale(.55f);
             auto item = CCMenuItemExt::createSpriteExtra(play, [showcase](auto) { openWeb(showcase); });
@@ -540,7 +560,6 @@ class ListPopup : public Popup {
         BannerNode* banner;
         CCLayerGradient* shade;
         CCNode* border;
-        CCMenu* menu;
     };
 
     async::TaskHolder<web::WebResponse> m_levelsTask;
@@ -586,6 +605,8 @@ class ListPopup : public Popup {
         m_scroll = ScrollLayer::create(CCSize{VIEW_W, VIEW_H});
         // El ancla del ScrollLayer de Geode esta en su centro.
         m_scroll->setPosition({450.f / 2, 34.f + VIEW_H / 2});
+        // Arrastrar sobre una fila desplaza la lista en vez de tocarla.
+        m_scroll->setStealingTouches(true);
         m_mainLayer->addChild(m_scroll);
 
         m_status = CCLabelBMFont::create("", "bigFont.fnt");
@@ -701,11 +722,6 @@ class ListPopup : public Popup {
         return text;
     }
 
-    bool mouseInView() {
-        auto local = m_scroll->convertToNodeSpace(getMousePos());
-        return local.x >= 0.f && local.x <= VIEW_W && local.y >= 0.f && local.y <= VIEW_H;
-    }
-
     CCNode* makeBorder() {
         auto border = CCNode::create();
         auto side = [border](float x, float y, float w, float h) {
@@ -769,16 +785,15 @@ class ListPopup : public Popup {
             "bigFont.fnt", .3f, {357.f, 20.f}, 1.f, 75.f);
         points->setColor({110, 255, 160});
 
-        auto menu = CCMenu::create();
-        menu->setPosition({0.f, 0.f});
+        auto menu = ClippedMenu::create(m_scroll);
         row->addChild(menu, 4);
 
         // El boton View va primero para que gane sobre el toque de toda la fila.
         auto view = ButtonSprite::create("View", "bigFont.fnt", "GJ_button_01.png", .8f);
         view->setScale(.5f);
         auto viewItem = CCMenuItemExt::createSpriteExtra(view,
-            [this, id = level["levelId"].asString().unwrapOr("")](auto) {
-                if (this->mouseInView()) LevelOpener::get().open(id);
+            [id = level["levelId"].asString().unwrapOr("")](auto) {
+                LevelOpener::get().open(id);
             });
         viewItem->setPosition({385.f, ROW_H / 2});
         menu->addChild(viewItem);
@@ -786,14 +801,14 @@ class ListPopup : public Popup {
         auto area = CCNode::create();
         area->setContentSize({ROW_W, ROW_H});
         auto openItem = CCMenuItemExt::createSpriteExtra(area, [this, index](auto) {
-            if (this->mouseInView()) this->openDetail(index);
+            this->openDetail(index);
         });
         openItem->setPosition({ROW_W / 2, ROW_H / 2});
         openItem->m_scaleMultiplier = 1.f;
         menu->addChild(openItem);
 
         m_scroll->m_contentLayer->addChild(row);
-        m_rows.push_back({row, banner, shade, border, menu});
+        m_rows.push_back({row, banner, shade, border});
     }
 
     void openDetail(size_t index) {
@@ -822,20 +837,24 @@ class ListPopup : public Popup {
         handleTouchPriority(this);
     }
 
-    // Solo las filas a la vista se reproducen; la que esta bajo el mouse se resalta.
+    // Solo las filas a la vista se reproducen; en PC, la que esta bajo el mouse se resalta.
     void update(float dt) override {
         float offset = m_scroll->m_contentLayer->getPositionY();
         bool covered = m_detail && m_detail->getParent();
-        bool inView = !covered && this->mouseInView();
+#ifdef GEODE_IS_DESKTOP
         auto mouse = getMousePos();
+        auto inScroll = m_scroll->convertToNodeSpace(mouse);
+        bool inView = !covered && inScroll.x >= 0.f && inScroll.x <= VIEW_W
+            && inScroll.y >= 0.f && inScroll.y <= VIEW_H;
+#endif
 
         for (auto& row : m_rows) {
             float y = row.node->getPositionY() + offset;
             bool visible = y + ROW_H / 2 > 0.f && y - ROW_H / 2 < VIEW_H;
             row.node->setVisible(visible);
             row.banner->setActive(visible && !covered);
-            row.menu->setEnabled(inView);
 
+#ifdef GEODE_IS_DESKTOP
             auto local = row.node->convertToNodeSpace(mouse);
             bool hover = visible && inView && local.x >= 0.f && local.x <= ROW_W && local.y >= 0.f && local.y <= ROW_H;
             float target = hover ? 1.02f : 1.f;
@@ -844,6 +863,7 @@ class ListPopup : public Popup {
             row.shade->setStartOpacity(hover ? 160 : 215);
             row.shade->setEndOpacity(hover ? 20 : 90);
             row.border->setVisible(hover);
+#endif
         }
     }
 
