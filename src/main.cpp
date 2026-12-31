@@ -389,8 +389,8 @@ class DetailPopup : public Popup {
     void field(CCNode* parent, float x, float width, std::string const& title, std::string const& value) {
         float height = parent->getContentHeight();
         addBox(parent, {x, height / 2}, {width, height}, {25, 25, 32}, 235, 1);
-        auto small = addLabel(parent, title, "chatFont.fnt", .45f, {x + 8.f, height - 10.f}, 0.f, width - 16.f);
-        small->setColor({160, 160, 175});
+        auto caption = addLabel(parent, title, "chatFont.fnt", .45f, {x + 8.f, height - 10.f}, 0.f, width - 16.f);
+        caption->setColor({160, 160, 175});
         addLabel(parent, value, "bigFont.fnt", .45f, {x + 8.f, 12.f}, 0.f, width - 16.f);
     }
 
