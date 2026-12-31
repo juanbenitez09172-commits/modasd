@@ -5,7 +5,12 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
 project(ImpossibleList VERSION 1.0.0)
 
-add_library(${PROJECT_NAME} SHARED src/main.cpp src/video.cpp)
+add_library(${PROJECT_NAME} SHARED src/main.cpp)
+if (ANDROID)
+    target_sources(${PROJECT_NAME} PRIVATE src/video_android.cpp)
+else()
+    target_sources(${PROJECT_NAME} PRIVATE src/video.cpp)
+endif()
 
 if (NOT DEFINED ENV{GEODE_SDK})
     message(FATAL_ERROR "Falta la variable GEODE_SDK")
@@ -14,4 +19,8 @@ endif()
 add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
 setup_geode_mod(${PROJECT_NAME})
 
-target_link_libraries(${PROJECT_NAME} mfplat mfreadwrite mfuuid ole32 opengl32)
+if (ANDROID)
+    target_link_libraries(${PROJECT_NAME} mediandk GLESv2)
+else()
+    target_link_libraries(${PROJECT_NAME} mfplat mfreadwrite mfuuid ole32 opengl32)
+endif()
