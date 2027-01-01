@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <mutex>
 #include <thread>
@@ -52,18 +53,35 @@ namespace {
         type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
         if (failed(state, "formato", reader->SetCurrentMediaType(video, nullptr, type.Get()))) return;
 
-        UINT32 srcW = 0, srcH = 0;
+        // frame = tamano del buffer; src = la parte visible (sin el relleno).
+        UINT32 frameW = 0, frameH = 0, srcW = 0, srcH = 0, offX = 0, offY = 0;
         LONG stride = 0;
         auto readSize = [&] {
             ComPtr<IMFMediaType> current;
             if (FAILED(reader->GetCurrentMediaType(video, &current))) return false;
-            if (FAILED(MFGetAttributeSize(current.Get(), MF_MT_FRAME_SIZE, &srcW, &srcH)) || !srcW || !srcH) return false;
+            if (FAILED(MFGetAttributeSize(current.Get(), MF_MT_FRAME_SIZE, &frameW, &frameH)) || !frameW || !frameH) return false;
+            srcW = frameW;
+            srcH = frameH;
+            offX = offY = 0;
+            // El H.264 rellena a multiplos de 16 (242 de alto pasa a 256).
+            MFVideoArea area{};
+            if (SUCCEEDED(current->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,
+                    reinterpret_cast<UINT8*>(&area), sizeof(area), nullptr))
+                && area.Area.cx > 0 && area.Area.cy > 0
+                && area.OffsetX.value >= 0 && area.OffsetY.value >= 0
+                && static_cast<UINT32>(area.OffsetX.value + area.Area.cx) <= frameW
+                && static_cast<UINT32>(area.OffsetY.value + area.Area.cy) <= frameH) {
+                offX = area.OffsetX.value;
+                offY = area.OffsetY.value;
+                srcW = area.Area.cx;
+                srcH = area.Area.cy;
+            }
             UINT32 value = 0;
             if (SUCCEEDED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &value))) {
                 stride = static_cast<LONG>(static_cast<INT32>(value));
             }
             else {
-                stride = -static_cast<LONG>(srcW) * 4;
+                stride = -static_cast<LONG>(frameW) * 4;
             }
             return true;
         };
@@ -106,18 +124,20 @@ namespace {
             if (failed(state, "bloquear", buffer->Lock(&data, nullptr, &length))) return;
             LONG pitch = stride;
             size_t rowBytes = static_cast<size_t>(pitch < 0 ? -pitch : pitch);
-            if (rowBytes < static_cast<size_t>(srcW) * 4 || rowBytes * srcH > length) {
+            if (rowBytes < static_cast<size_t>(frameW) * 4 || rowBytes * frameH > length) {
                 buffer->Unlock();
                 failed(state, "tamano", E_UNEXPECTED);
                 return;
             }
             // Con stride negativo la imagen viene de abajo hacia arriba.
-            BYTE const* scan = pitch < 0 ? data + rowBytes * (srcH - 1) : data;
+            BYTE const* scan = pitch < 0 ? data + rowBytes * (frameH - 1) : data;
+            scan += static_cast<ptrdiff_t>(pitch) * static_cast<ptrdiff_t>(offY) + offX * 4;
 
-            // Hasta 1280 de ancho. Si hay que achicar, promedia 4 puntos
-            // por pixel para que no queden dientes.
-            int w = static_cast<int>(std::min<UINT32>(srcW, 1280));
-            int h = std::max(1, static_cast<int>(static_cast<uint64_t>(srcH) * w / srcW));
+            // El limite es por cantidad de pixeles y no por ancho: los banners
+            // muy alargados (1920x242) quedan a resolucion completa.
+            double shrink = std::min(1.0, std::sqrt(1280.0 * 720.0 / (static_cast<double>(srcW) * srcH)));
+            int w = std::max(1, static_cast<int>(srcW * shrink));
+            int h = std::max(1, static_cast<int>(srcH * shrink));
             pixels.resize(static_cast<size_t>(w) * h * 4);
             uint64_t halfX = srcW > static_cast<UINT32>(w) ? srcW / w / 2 + (srcW % w ? 1 : 0) : 0;
             uint64_t halfY = srcH > static_cast<UINT32>(h) ? srcH / h / 2 + (srcH % h ? 1 : 0) : 0;

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -120,8 +121,10 @@ namespace {
         size_t lastLuma = layout.bottom * stride + layout.right;
         if (lastLuma >= size || uStart + lastChroma >= size || vStart + lastChroma >= size) return false;
 
-        outW = std::min(srcW, 960);
-        outH = std::max(1, srcH * outW / srcW);
+        // Limite por pixeles, no por ancho: un banner de 1920x242 no se achica.
+        double shrink = std::min(1.0, std::sqrt(960.0 * 540.0 / (static_cast<double>(srcW) * srcH)));
+        outW = std::max(1, static_cast<int>(srcW * shrink));
+        outH = std::max(1, static_cast<int>(srcH * shrink));
         out.resize(static_cast<size_t>(outW) * outH * 4);
         auto clamp = [](int v) { return static_cast<uint8_t>(std::clamp(v, 0, 255)); };
 
