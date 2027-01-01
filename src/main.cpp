@@ -394,10 +394,11 @@ class BannerNode : public CCNode {
         if (!m_texture || m_texture->getPixelsWide() != static_cast<unsigned>(m_width)
             || m_texture->getPixelsHigh() != static_cast<unsigned>(m_height)) {
             auto texture = new CCTexture2D();
-            float scale = CCDirector::get()->getContentScaleFactor();
+            // El tamano va en PIXELES: getContentSize() ya lo divide por la
+            // escala. Dividirlo aca mostraba solo una esquina agrandada.
             texture->initWithData(
                 m_pixels.data(), kCCTexture2DPixelFormat_RGBA8888, m_width, m_height,
-                {m_width / scale, m_height / scale}
+                {static_cast<float>(m_width), static_cast<float>(m_height)}
             );
             m_texture = texture;
             texture->release();
@@ -405,6 +406,8 @@ class BannerNode : public CCNode {
         }
         else {
             ccGLBindTexture2D(m_texture->getName());
+            // Otras texturas cambian la alineacion; con 1 sirve cualquier ancho.
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, m_width, m_height, GL_RGBA, GL_UNSIGNED_BYTE, m_pixels.data());
         }
     }
