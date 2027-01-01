@@ -120,7 +120,7 @@ namespace {
         size_t lastLuma = layout.bottom * stride + layout.right;
         if (lastLuma >= size || uStart + lastChroma >= size || vStart + lastChroma >= size) return false;
 
-        outW = std::min(srcW, 384);
+        outW = std::min(srcW, 960);
         outH = std::max(1, srcH * outW / srcW);
         out.resize(static_cast<size_t>(outW) * outH * 4);
         auto clamp = [](int v) { return static_cast<uint8_t>(std::clamp(v, 0, 255)); };

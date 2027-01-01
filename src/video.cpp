@@ -114,17 +114,30 @@ namespace {
             // Con stride negativo la imagen viene de abajo hacia arriba.
             BYTE const* scan = pitch < 0 ? data + rowBytes * (srcH - 1) : data;
 
-            int w = static_cast<int>(std::min<UINT32>(srcW, 480));
+            // Hasta 1280 de ancho. Si hay que achicar, promedia 4 puntos
+            // por pixel para que no queden dientes.
+            int w = static_cast<int>(std::min<UINT32>(srcW, 1280));
             int h = std::max(1, static_cast<int>(static_cast<uint64_t>(srcH) * w / srcW));
             pixels.resize(static_cast<size_t>(w) * h * 4);
+            uint64_t halfX = srcW > static_cast<UINT32>(w) ? srcW / w / 2 + (srcW % w ? 1 : 0) : 0;
+            uint64_t halfY = srcH > static_cast<UINT32>(h) ? srcH / h / 2 + (srcH % h ? 1 : 0) : 0;
             for (int y = 0; y < h; y++) {
-                BYTE const* row = scan + static_cast<ptrdiff_t>(pitch) * static_cast<ptrdiff_t>(static_cast<uint64_t>(y) * srcH / h);
+                uint64_t sy0 = static_cast<uint64_t>(y) * srcH / h;
+                uint64_t sy1 = std::min<uint64_t>(sy0 + halfY, srcH - 1);
+                BYTE const* row0 = scan + static_cast<ptrdiff_t>(pitch) * static_cast<ptrdiff_t>(sy0);
+                BYTE const* row1 = scan + static_cast<ptrdiff_t>(pitch) * static_cast<ptrdiff_t>(sy1);
                 uint8_t* dst = pixels.data() + static_cast<size_t>(y) * w * 4;
                 for (int x = 0; x < w; x++) {
-                    BYTE const* p = row + (static_cast<uint64_t>(x) * srcW / w) * 4;
-                    dst[x * 4 + 0] = p[2];
-                    dst[x * 4 + 1] = p[1];
-                    dst[x * 4 + 2] = p[0];
+                    uint64_t sx0 = static_cast<uint64_t>(x) * srcW / w;
+                    uint64_t sx1 = std::min<uint64_t>(sx0 + halfX, srcW - 1);
+                    BYTE const* a = row0 + sx0 * 4;
+                    BYTE const* b = row0 + sx1 * 4;
+                    BYTE const* c = row1 + sx0 * 4;
+                    BYTE const* d = row1 + sx1 * 4;
+                    for (int channel = 0; channel < 3; channel++) {
+                        int from = 2 - channel;
+                        dst[x * 4 + channel] = static_cast<uint8_t>((a[from] + b[from] + c[from] + d[from] + 2) / 4);
+                    }
                     dst[x * 4 + 3] = 255;
                 }
             }
