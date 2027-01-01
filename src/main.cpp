@@ -643,12 +643,11 @@ class ListPopup : public Popup {
             m_page = 1;
             this->load();
         });
-        this->addButton("<", Anchor::Bottom, {-60.f, 18.f}, [this] {
-            if (m_page > 1) { m_page--; this->load(); }
-        });
-        this->addButton(">", Anchor::Bottom, {60.f, 18.f}, [this] {
-            if (m_page < m_totalPages) { m_page++; this->load(); }
-        });
+        // Flecha simple: una pagina. Flecha doble: primera o ultima.
+        this->addArrow("GJ_arrow_01_001.png", false, false, -55.f, [this] { this->goTo(m_page - 1); });
+        this->addArrow("GJ_arrow_01_001.png", true, false, 55.f, [this] { this->goTo(m_page + 1); });
+        this->addArrow("GJ_arrow_03_001.png", false, true, -100.f, [this] { this->goTo(1); });
+        this->addArrow("GJ_arrow_03_001.png", true, true, 100.f, [this] { this->goTo(m_totalPages); });
 
         m_pageLabel = CCLabelBMFont::create("", "goldFont.fnt");
         m_pageLabel->setScale(.5f);
@@ -680,6 +679,31 @@ class ListPopup : public Popup {
         sprite->setScale(.6f);
         auto button = CCMenuItemExt::createSpriteExtra(sprite, [callback](auto) { callback(); });
         m_buttonMenu->addChildAtPosition(button, anchor, offset);
+    }
+
+    template <class F>
+    void addArrow(char const* frame, bool right, bool twice, float x, F callback) {
+        auto icon = CCSprite::create();
+        icon->setCascadeColorEnabled(true);
+        icon->setCascadeOpacityEnabled(true);
+        auto size = CCSprite::createWithSpriteFrameName(frame)->getContentSize();
+        icon->setContentSize(size + CCSize{twice ? 20.f : 0.f, 0.f});
+        for (int i = 0; i < (twice ? 2 : 1); i++) {
+            auto arrow = CCSprite::createWithSpriteFrameName(frame);
+            arrow->setFlipX(right);
+            arrow->setPosition({size.width / 2 + i * 20.f, size.height / 2});
+            icon->addChild(arrow);
+        }
+        icon->setScale(.45f);
+        auto button = CCMenuItemExt::createSpriteExtra(icon, [callback](auto) { callback(); });
+        m_buttonMenu->addChildAtPosition(button, Anchor::Bottom, {x, 18.f});
+    }
+
+    void goTo(int page) {
+        page = std::clamp(page, 1, m_totalPages);
+        if (page == m_page) return;
+        m_page = page;
+        this->load();
     }
 
     void loadNames() {
